@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Coffee, Cpu, Lock, ShieldCheck, Sparkles, Zap } from 'lucide-react';
+import { Coffee, Cpu, Lock, MessageSquareHeart, ShieldCheck, Sparkles, Zap } from 'lucide-react';
 import type { ToolId } from './types';
 import { Header, TOOL_ITEMS } from './components/Header';
 import { OrganizeTool } from './components/OrganizeTool';
@@ -9,10 +9,12 @@ import { WatermarkTool } from './components/WatermarkTool';
 import { ImageEditorTool } from './components/ImageEditorTool';
 import { ScannerTool } from './components/ScannerTool';
 import { SupportModal } from './components/SupportModal';
+import { GuestbookModal } from './components/GuestbookModal';
 
 export function App() {
   const [activeTool, setActiveTool] = useState<ToolId>('organize');
   const [supportOpen, setSupportOpen] = useState(false);
+  const [guestbookOpen, setGuestbookOpen] = useState(false);
   const [dark, setDark] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem('pdf-studio-theme');
@@ -52,6 +54,7 @@ export function App() {
         dark={dark}
         onToggleDark={() => setDark((d) => !d)}
         onOpenSupport={() => setSupportOpen(true)}
+        onOpenGuestbook={() => setGuestbookOpen(true)}
       />
 
       <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-4 sm:px-6 sm:py-6">
@@ -170,10 +173,18 @@ export function App() {
             <span>React 19 · TypeScript · Tailwind v4 · PDF.js v6 · pdf-lib</span>
           </div>
           <div className="flex items-center gap-4">
-            <span className="inline-flex items-center gap-1.5 text-emerald-600 dark:text-emerald-400">
+            <span className="hidden items-center gap-1.5 text-emerald-600 sm:inline-flex dark:text-emerald-400">
               <ShieldCheck className="h-3.5 w-3.5" />
               全流程 0 字节上传
             </span>
+            <button
+              type="button"
+              onClick={() => setGuestbookOpen(true)}
+              className="inline-flex items-center gap-1 font-semibold text-blue-600 hover:underline dark:text-cyan-300"
+            >
+              <MessageSquareHeart className="h-3.5 w-3.5" />
+              留言反馈
+            </button>
             <button
               type="button"
               onClick={() => setSupportOpen(true)}
@@ -187,6 +198,7 @@ export function App() {
       </footer>
 
       <SupportModal open={supportOpen} onClose={() => setSupportOpen(false)} />
+      <GuestbookModal open={guestbookOpen} onClose={() => setGuestbookOpen(false)} />
     </div>
   );
 }

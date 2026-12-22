@@ -3,6 +3,7 @@ import {
   FileArchive,
   Images,
   Layers,
+  MessageSquareHeart,
   Moon,
   ScanLine,
   ShieldCheck,
@@ -18,6 +19,7 @@ interface HeaderProps {
   dark: boolean;
   onToggleDark: () => void;
   onOpenSupport: () => void;
+  onOpenGuestbook: () => void;
 }
 
 export const TOOL_ITEMS: Array<{
@@ -98,6 +100,7 @@ export function Header({
   dark,
   onToggleDark,
   onOpenSupport,
+  onOpenGuestbook,
 }: HeaderProps) {
   return (
     <header className="sticky top-0 z-40 border-b border-slate-200/75 bg-white/75 backdrop-blur-xl dark:border-slate-800/70 dark:bg-[#050814]/75">
@@ -167,15 +170,24 @@ export function Header({
           })}
         </nav>
 
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+          <button
+            type="button"
+            onClick={onOpenGuestbook}
+            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-xl border border-blue-500/30 bg-blue-50/70 px-2.5 py-1.5 text-xs font-semibold text-blue-700 transition hover:border-blue-500 hover:bg-blue-600 hover:text-white sm:px-3 dark:border-cyan-400/30 dark:bg-cyan-500/10 dark:text-cyan-300 dark:hover:bg-cyan-500/25"
+          >
+            <MessageSquareHeart className="h-3.5 w-3.5 shrink-0 sm:h-4 sm:w-4" />
+            <span>留言</span>
+          </button>
           <button
             type="button"
             onClick={onOpenSupport}
-            className="btn-shimmer inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border border-amber-400/40 bg-gradient-to-r from-amber-50 to-orange-50 px-3 py-1.5 text-xs font-semibold text-amber-800 transition hover:border-amber-400 hover:shadow-sm sm:text-sm dark:border-amber-500/30 dark:from-amber-500/15 dark:to-orange-500/15 dark:text-amber-300 dark:hover:border-amber-400/60"
+            aria-label="赞赏支持"
+            title="请作者喝杯咖啡"
+            className="btn-shimmer inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border border-amber-400/40 bg-gradient-to-r from-amber-50 to-orange-50 px-2.5 py-1.5 text-xs font-semibold text-amber-800 transition hover:border-amber-400 hover:shadow-sm sm:px-3 dark:border-amber-500/30 dark:from-amber-500/15 dark:to-orange-500/15 dark:text-amber-300 dark:hover:border-amber-400/60"
           >
-            <Coffee className="h-4 w-4 shrink-0" />
-            <span className="hidden sm:inline">请喝咖啡</span>
-            <span className="sm:hidden">赞赏</span>
+            <Coffee className="h-3.5 w-3.5 shrink-0 sm:h-4 sm:w-4" />
+            <span className="hidden sm:inline">赞赏</span>
           </button>
           <button
             type="button"
