@@ -4,6 +4,8 @@ import {
   ArrowUp,
   Camera,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Download,
   Eye,
   ImagePlus,
@@ -36,6 +38,7 @@ import {
 } from '../lib/perspective';
 import { createDemoTiltedDocFile } from '../lib/demoAssets';
 import { FileDropzone } from './FileDropzone';
+import { FullscreenCamera } from './FullscreenCamera';
 import { ProgressBanner } from './ProgressBanner';
 
 interface ScanPage {
@@ -51,6 +54,8 @@ interface ScanPage {
 }
 
 const CORNER_LABELS = ['左上', '右上', '右下', '左下'];
+const LOUPE_SIZE = 112;
+const LOUPE_ZOOM = 2.6;
 
 function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
@@ -76,15 +81,19 @@ export function ScannerTool() {
   const [marginPt, setMarginPt] = useState(16);
   const [quality, setQuality] = useState(0.86);
 
-  // Live camera modal state
+  // Fullscreen camera state
   const [cameraOpen, setCameraOpen] = useState(false);
-  const [cameraError, setCameraError] = useState<string | null>(null);
-  const videoRef = useRef<HTMLVideoElement | null>(null);
-  const streamRef = useRef<MediaStream | null>(null);
 
-  // Interactive preview & drag refs
+  // Interactive corner stage & magnifying loupe
   const cornerStageRef = useRef<HTMLDivElement | null>(null);
   const dragCornerIdxRef = useRef<number | null>(null);
+  const loupeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [loupeState, setLoupeState] = useState<{
+    idx: number;
+    x: number;
+    y: number;
+  } | null>(null);
+
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const imgCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
   const pagesRef = useRef<ScanPage[]>([]);
@@ -99,28 +108,18 @@ export function ScannerTool() {
     total: 0,
   });
 
-  const activePage = useMemo(
-    () => pages.find((p) => p.id === activeId) ?? pages[0] ?? null,
+  const activeIndex = useMemo(
+    () => (pages.length === 0 ? -1 : Math.max(0, pages.findIndex((p) => p.id === activeId))),
     [activeId, pages],
   );
-
-  // Cleanup object URLs & camera stream on unmount
-  const stopCamera = useCallback(() => {
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((t) => t.stop());
-      streamRef.current = null;
-    }
-    if (videoRef.current) {
-      videoRef.current.srcObject = null;
-    }
-  }, []);
+  const activePage = activeIndex >= 0 ? pages[activeIndex] : null;
+  const lastThumbUrl = pages.length > 0 ? pages[pages.length - 1].thumbUrl : null;
 
   useEffect(() => {
     return () => {
-      stopCamera();
       pagesRef.current.forEach((p) => URL.revokeObjectURL(p.url));
     };
-  }, [stopCamera]);
+  }, []);
 
   const loadCachedImage = useCallback(async (page: ScanPage): Promise<HTMLImageElement> => {
     const cached = imgCacheRef.current.get(page.id);
@@ -130,35 +129,7 @@ export function ScannerTool() {
     return img;
   }, []);
 
-  // Re-render flattened preview canvas whenever switching to preview or editing active page
-  useEffect(() => {
-    if (viewMode !== 'preview' || !activePage) return;
-    let cancelled = false;
-    loadCachedImage(activePage)
-      .then((img) => {
-        if (cancelled) return;
-        const target = previewCanvasRef.current;
-        if (!target) return;
-        const out = warpAndFilterScan(
-          img,
-          activePage.corners,
-          activePage.filter,
-          activePage.rotation,
-          1200,
-        );
-        target.width = out.width;
-        target.height = out.height;
-        target.getContext('2d')?.drawImage(out, 0, 0);
-      })
-      .catch(() => {
-        if (!cancelled) setError('生成扫描预览失败');
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [activePage, loadCachedImage, viewMode]);
-
-  const addImageFiles = async (files: File[]) => {
+  const addImageFiles = useCallback(async (files: File[], switchToCorners = true) => {
     const imageFiles = files.filter((f) => f.type.startsWith('image/'));
     if (imageFiles.length === 0) {
       setError('请选择有效的图片文件（JPG / PNG / WebP）');
@@ -200,54 +171,122 @@ export function ScannerTool() {
 
     setPages((prev) => [...prev, ...added]);
     setActiveId((prev) => prev ?? added[0].id);
-    setViewMode('corners');
-    setNotice(`已添加 ${added.length} 页并自动估算纸张四角。拖拽圆点对齐边缘后，点击「成片预览」查看效果。`);
-  };
+    if (switchToCorners) setViewMode('corners');
+    setNotice(`已添加 ${added.length} 页并自动估算纸张四角。拖动圆点对齐边缘后，点击「成片预览」查看效果。`);
+  }, []);
 
-  const openCamera = async () => {
-    setCameraError(null);
-    setCameraOpen(true);
-    if (!navigator.mediaDevices?.getUserMedia) {
-      setCameraError('当前浏览器不支持摄像头调用，请直接使用“上传图片/拍照”按钮。');
-      return;
-    }
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          facingMode: { ideal: 'environment' },
-          width: { ideal: 1920 },
-          height: { ideal: 1080 },
-        },
-        audio: false,
-      });
-      streamRef.current = stream;
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-        await videoRef.current.play().catch(() => {});
+  // Clipboard paste (Ctrl+V) support for screenshots / copied photos
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      if (cameraOpen) return;
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      const files: File[] = [];
+      for (const item of items) {
+        if (item.type.startsWith('image/')) {
+          const file = item.getAsFile();
+          if (file) files.push(new File([file], `剪贴板_${Date.now()}.png`, { type: file.type }));
+        }
       }
-    } catch {
-      setCameraError('无法打开摄像头（可能未授权或无可用设备），你仍可点击「选择图片」从相册或系统相机导入。');
-    }
-  };
+      if (files.length > 0) {
+        e.preventDefault();
+        void addImageFiles(files);
+      }
+    };
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  }, [addImageFiles, cameraOpen]);
 
-  const closeCamera = () => {
-    stopCamera();
-    setCameraOpen(false);
-    setCameraError(null);
-  };
+  // Arrow keys to flip between scanned pages
+  useEffect(() => {
+    if (pages.length <= 1 || cameraOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.key === 'ArrowLeft' && activeIndex > 0) {
+        setActiveId(pages[activeIndex - 1].id);
+      } else if (e.key === 'ArrowRight' && activeIndex < pages.length - 1) {
+        setActiveId(pages[activeIndex + 1].id);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeIndex, cameraOpen, pages]);
 
-  const captureFromCamera = async () => {
-    const video = videoRef.current;
-    if (!video || !video.videoWidth || !video.videoHeight) return;
-    const c = document.createElement('canvas');
-    c.width = video.videoWidth;
-    c.height = video.videoHeight;
-    c.getContext('2d')?.drawImage(video, 0, 0, c.width, c.height);
-    const blob = await canvasToBlob(c, 'image/jpeg', 0.92);
-    const file = new File([blob], `拍照扫描_${pages.length + 1}.jpg`, { type: 'image/jpeg' });
-    await addImageFiles([file]);
-    closeCamera();
-  };
+  // Render magnified loupe while dragging a corner dot
+  useEffect(() => {
+    if (!loupeState || !activePage || !loupeCanvasRef.current) return;
+    const img = imgCacheRef.current.get(activePage.id);
+    if (!img) return;
+
+    const canvas = loupeCanvasRef.current;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const sampleRadiusX = (LOUPE_SIZE / LOUPE_ZOOM) * (img.naturalWidth / Math.max(1, cornerStageRef.current?.clientWidth ?? 600)) * 0.5;
+    const sampleRadiusY = (LOUPE_SIZE / LOUPE_ZOOM) * (img.naturalHeight / Math.max(1, cornerStageRef.current?.clientHeight ?? 450)) * 0.5;
+    const cx = loupeState.x * img.naturalWidth;
+    const cy = loupeState.y * img.naturalHeight;
+
+    ctx.clearRect(0, 0, LOUPE_SIZE, LOUPE_SIZE);
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(0, 0, LOUPE_SIZE, LOUPE_SIZE);
+
+    ctx.drawImage(
+      img,
+      cx - sampleRadiusX,
+      cy - sampleRadiusY,
+      sampleRadiusX * 2,
+      sampleRadiusY * 2,
+      0,
+      0,
+      LOUPE_SIZE,
+      LOUPE_SIZE,
+    );
+
+    // Precision crosshair
+    ctx.strokeStyle = 'rgba(34, 211, 238, 0.95)';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(LOUPE_SIZE / 2 - 14, LOUPE_SIZE / 2);
+    ctx.lineTo(LOUPE_SIZE / 2 + 14, LOUPE_SIZE / 2);
+    ctx.moveTo(LOUPE_SIZE / 2, LOUPE_SIZE / 2 - 14);
+    ctx.lineTo(LOUPE_SIZE / 2, LOUPE_SIZE / 2 + 14);
+    ctx.stroke();
+
+    ctx.fillStyle = '#22d3ee';
+    ctx.beginPath();
+    ctx.arc(LOUPE_SIZE / 2, LOUPE_SIZE / 2, 2.5, 0, Math.PI * 2);
+    ctx.fill();
+  }, [activePage, loupeState]);
+
+  // Re-render flattened preview canvas whenever switching to preview or editing active page
+  useEffect(() => {
+    if (viewMode !== 'preview' || !activePage) return;
+    let cancelled = false;
+    loadCachedImage(activePage)
+      .then((img) => {
+        if (cancelled) return;
+        const target = previewCanvasRef.current;
+        if (!target) return;
+        const out = warpAndFilterScan(
+          img,
+          activePage.corners,
+          activePage.filter,
+          activePage.rotation,
+          1200,
+        );
+        target.width = out.width;
+        target.height = out.height;
+        target.getContext('2d')?.drawImage(out, 0, 0);
+      })
+      .catch(() => {
+        if (!cancelled) setError('生成扫描预览失败');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activePage, loadCachedImage, viewMode]);
 
   const updateActivePage = (updater: (page: ScanPage) => ScanPage) => {
     if (!activePage) return;
@@ -260,13 +299,16 @@ export function ScannerTool() {
     const detected = estimateDocumentCorners(img);
     updateActivePage((p) => ({ ...p, corners: detected }));
     setViewMode('corners');
-    setNotice('已重新自动识别纸张四角（如需微调可继续拖动蓝色圆点）');
+    setNotice('已重新自动识别纸张四角（拖动圆点可配合放大镜精准微调）');
   };
 
   const handleCornerPointerDown = (e: React.PointerEvent, cornerIdx: number) => {
     e.stopPropagation();
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
     dragCornerIdxRef.current = cornerIdx;
+    if (activePage) {
+      setLoupeState({ idx: cornerIdx, x: activePage.corners[cornerIdx].x, y: activePage.corners[cornerIdx].y });
+    }
   };
 
   const handleCornerPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -276,6 +318,7 @@ export function ScannerTool() {
     const nx = clamp((e.clientX - rect.left) / Math.max(1, rect.width), 0, 1);
     const ny = clamp((e.clientY - rect.top) / Math.max(1, rect.height), 0, 1);
 
+    setLoupeState({ idx, x: nx, y: ny });
     updateActivePage((p) => {
       const nextCorners = [...p.corners] as QuadCorners;
       nextCorners[idx] = { x: nx, y: ny };
@@ -285,6 +328,7 @@ export function ScannerTool() {
 
   const handleCornerPointerUp = () => {
     dragCornerIdxRef.current = null;
+    setLoupeState(null);
   };
 
   const movePage = (index: number, delta: number) => {
@@ -310,6 +354,15 @@ export function ScannerTool() {
       }
       return next;
     });
+  };
+
+  const clearAllPages = () => {
+    pages.forEach((p) => URL.revokeObjectURL(p.url));
+    imgCacheRef.current.clear();
+    setPages([]);
+    setActiveId(null);
+    setError(null);
+    setNotice('已清空所有扫描页面');
   };
 
   const applyFilterToAll = () => {
@@ -404,37 +457,43 @@ export function ScannerTool() {
     : '';
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-end">
         <div>
           <h2 className="text-xl font-bold tracking-tight text-slate-900 sm:text-2xl dark:text-white">
-            扫描文件生成 PDF（网页版扫描全能）
+            扫描文件生成 PDF
           </h2>
           <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-            手机拍照或导入斜拍照片 → 自动/手动四角透视拉正 → 消除灯影提亮纸面 → 批量合成高清 A4 PDF。
+            全屏连拍或导入照片（支持 Ctrl+V 粘贴）→ 放大镜精准对齐四角 → 智能去阴影 → 批量合成 A4 PDF。
           </p>
         </div>
 
         <button
           type="button"
-          onClick={() => void openCamera()}
-          className="btn-shimmer inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl border border-cyan-500/40 bg-cyan-500/10 px-4 py-2 text-xs font-semibold text-cyan-800 transition hover:bg-cyan-500 hover:text-white sm:text-sm dark:text-cyan-300"
+          onClick={() => setCameraOpen(true)}
+          className="btn-shimmer inline-flex shrink-0 items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-sky-500 to-teal-500 px-4 py-2.5 text-xs font-semibold text-white shadow-md shadow-sky-500/25 transition hover:opacity-95 sm:text-sm"
         >
           <Camera className="h-4 w-4" />
-          打开摄像头拍照
+          全屏连拍扫描
         </button>
       </div>
 
       <ProgressBanner progress={progress} />
 
       {error && (
-        <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">
-          {error}
+        <div className="flex items-start justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">
+          <span>{error}</span>
+          <button type="button" onClick={() => setError(null)} aria-label="关闭提示" className="shrink-0 opacity-70 hover:opacity-100">
+            <X className="h-4 w-4" />
+          </button>
         </div>
       )}
       {notice && (
-        <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-700 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300">
-          {notice}
+        <div className="flex items-start justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-700 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300">
+          <span>{notice}</span>
+          <button type="button" onClick={() => setNotice(null)} aria-label="关闭提示" className="shrink-0 opacity-70 hover:opacity-100">
+            <X className="h-4 w-4" />
+          </button>
         </div>
       )}
 
@@ -442,19 +501,19 @@ export function ScannerTool() {
         <FileDropzone
           accept="image/png,image/jpeg,image/webp"
           multiple
-          title="拖拽纸质文件照片到这里，或点击选择/拍照上传"
-          subtitle="支持多页批量导入，内置四角透视单应性变换（Homography）与光照归一化去阴影算法，100% 本地完成。"
-          onFiles={addImageFiles}
+          title="拖拽纸质文件照片到这里，或点击导入 / 粘贴截图"
+          subtitle="内置四角透视单应性变换（Homography）、2.6× 放大镜微调与光照归一化去阴影，100% 本地完成。"
+          onFiles={(files) => void addImageFiles(files)}
           demoLabel="一键加载斜拍示例文档"
           onLoadDemo={() => {
             void createDemoTiltedDocFile().then((f) => addImageFiles([f]));
           }}
         />
       ) : (
-        <div className="grid gap-6 lg:grid-cols-12">
+        <div className="grid gap-5 lg:grid-cols-12">
           {/* Left Workspace */}
           <div className="flex flex-col space-y-3 lg:col-span-8">
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-200 bg-white px-4 py-2.5 dark:border-slate-800 dark:bg-slate-900/80">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-200 bg-white px-3.5 py-2.5 dark:border-slate-800 dark:bg-slate-900/80">
               <div className="inline-flex rounded-xl border border-slate-200 bg-slate-100 p-0.5 dark:border-slate-700 dark:bg-slate-950">
                 <button
                   type="button"
@@ -481,6 +540,32 @@ export function ScannerTool() {
                   成片预览
                 </button>
               </div>
+
+              {pages.length > 1 && (
+                <div className="flex items-center gap-1 rounded-xl border border-slate-200 bg-slate-50 px-1.5 py-1 text-xs dark:border-slate-700 dark:bg-slate-800">
+                  <button
+                    type="button"
+                    disabled={activeIndex <= 0}
+                    onClick={() => setActiveId(pages[activeIndex - 1].id)}
+                    aria-label="上一页"
+                    className="rounded p-0.5 hover:bg-white disabled:opacity-35 dark:hover:bg-slate-700"
+                  >
+                    <ChevronLeft className="h-3.5 w-3.5" />
+                  </button>
+                  <span className="min-w-10 text-center tabular-nums font-medium">
+                    {activeIndex + 1}/{pages.length}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={activeIndex >= pages.length - 1}
+                    onClick={() => setActiveId(pages[activeIndex + 1].id)}
+                    aria-label="下一页"
+                    className="rounded p-0.5 hover:bg-white disabled:opacity-35 dark:hover:bg-slate-700"
+                  >
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              )}
 
               <div className="flex flex-wrap items-center gap-1.5">
                 <button
@@ -515,7 +600,7 @@ export function ScannerTool() {
                   }}
                   className="rounded-xl border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
                 >
-                  重置四角
+                  重置
                 </button>
               </div>
             </div>
@@ -552,7 +637,7 @@ export function ScannerTool() {
                     />
                   </svg>
 
-                  {/* 4 Draggable Corner Handles */}
+                  {/* 4 Draggable Corner Handles with generous touch hit areas */}
                   {activePage.corners.map((pt, idx) => (
                     <button
                       key={CORNER_LABELS[idx]}
@@ -560,11 +645,32 @@ export function ScannerTool() {
                       aria-label={`拖动${CORNER_LABELS[idx]}角点`}
                       onPointerDown={(e) => handleCornerPointerDown(e, idx)}
                       style={{ left: `${pt.x * 100}%`, top: `${pt.y * 100}%` }}
-                      className="absolute flex h-7 w-7 -translate-x-1/2 -translate-y-1/2 cursor-grab items-center justify-center rounded-full border-2 border-white bg-gradient-to-br from-blue-600 to-cyan-500 text-[10px] font-bold text-white shadow-lg shadow-cyan-500/40 ring-2 ring-cyan-400/50 transition-transform hover:scale-110 active:cursor-grabbing active:scale-125"
+                      className="absolute flex h-11 w-11 -translate-x-1/2 -translate-y-1/2 cursor-grab items-center justify-center active:cursor-grabbing"
                     >
-                      {idx + 1}
+                      <span className="flex h-6.5 w-6.5 items-center justify-center rounded-full border-2 border-white bg-gradient-to-br from-blue-600 to-cyan-500 text-[10px] font-bold text-white shadow-lg shadow-cyan-500/45 ring-2 ring-cyan-400/55 transition-transform hover:scale-110">
+                        {idx + 1}
+                      </span>
                     </button>
                   ))}
+
+                  {/* Precision 2.6× Magnifying Loupe (offset away from finger/cursor) */}
+                  {loupeState && (
+                    <div
+                      style={{
+                        left: `${loupeState.x * 100}%`,
+                        top: `${loupeState.y * 100}%`,
+                        transform: `translate(${loupeState.x > 0.72 ? '-115%' : loupeState.x < 0.28 ? '15%' : '-50%'}, ${loupeState.y < 0.28 ? '36px' : 'calc(-100% - 36px)'})`,
+                      }}
+                      className="pointer-events-none absolute z-30 overflow-hidden rounded-full border-[3px] border-cyan-400 bg-slate-950 shadow-2xl ring-2 ring-black/40"
+                    >
+                      <canvas
+                        ref={loupeCanvasRef}
+                        width={LOUPE_SIZE}
+                        height={LOUPE_SIZE}
+                        className="block h-28 w-28"
+                      />
+                    </div>
+                  )}
                 </div>
               ) : (
                 <canvas
@@ -576,8 +682,8 @@ export function ScannerTool() {
 
             <p className="text-center text-xs text-slate-500 dark:text-slate-400">
               {viewMode === 'corners'
-                ? '拖动 1-4 号圆点（左上→右上→右下→左下）对齐纸张四角，再切换「成片预览」查看透视拉正效果。'
-                : '当前展示的是真实 Homography 透视拉正 + 光照去阴影增强后的成片效果，直接导出即为清晰扫描 PDF。'}
+                ? '拖动 1-4 号圆点时会自动弹出放大镜，松手后切换「成片预览」查看透视拉正效果。'
+                : '当前展示的是真实 Homography 透视拉正 + 光照去阴影增强后的成片效果。'}
             </p>
           </div>
 
@@ -629,20 +735,28 @@ export function ScannerTool() {
               <div className="border-t border-slate-100 pt-3 dark:border-slate-800">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-xs font-bold text-slate-800 dark:text-slate-100">
-                    已扫描页面 ({pages.length})
+                    已扫描 ({pages.length})
                   </span>
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setCameraOpen(true)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-2 py-1 text-[11px] font-semibold text-cyan-700 transition hover:bg-cyan-500 hover:text-white dark:text-cyan-300"
+                    >
+                      <Camera className="h-3 w-3" />
+                      连拍
+                    </button>
                     <button
                       type="button"
                       onClick={() => void createDemoTiltedDocFile().then((f) => addImageFiles([f]))}
                       className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
                     >
                       <Sparkles className="h-3 w-3 text-cyan-500" />
-                      示例页
+                      示例
                     </button>
                     <label className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-blue-500/40 bg-blue-500/10 px-2 py-1 text-[11px] font-semibold text-blue-700 transition hover:bg-blue-600 hover:text-white dark:text-cyan-300">
                       <ImagePlus className="h-3 w-3" />
-                      加页
+                      加图
                       <input
                         type="file"
                         accept="image/png,image/jpeg,image/webp"
@@ -721,6 +835,16 @@ export function ScannerTool() {
                     );
                   })}
                 </div>
+
+                {pages.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={clearAllPages}
+                    className="mt-2 w-full rounded-xl py-1.5 text-[11px] font-medium text-rose-500 transition hover:bg-rose-50 dark:hover:bg-rose-950/30"
+                  >
+                    清空全部 {pages.length} 页
+                  </button>
+                )}
               </div>
             </div>
 
@@ -793,81 +917,15 @@ export function ScannerTool() {
         </div>
       )}
 
-      {/* Live Camera Capture Modal */}
-      {cameraOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm"
-          onClick={closeCamera}
-        >
-          <div
-            className="w-full max-w-2xl overflow-hidden rounded-3xl border border-slate-700 bg-slate-950 shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3.5">
-              <div className="flex items-center gap-2 text-sm font-bold text-white">
-                <Camera className="h-4 w-4 text-cyan-400" />
-                摄像头实时扫描拍照
-              </div>
-              <button
-                type="button"
-                onClick={closeCamera}
-                aria-label="关闭摄像头"
-                className="flex h-8 w-8 items-center justify-center rounded-xl text-slate-400 hover:bg-slate-800 hover:text-white"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <div className="relative flex aspect-[4/3] items-center justify-center bg-black">
-              {cameraError ? (
-                <div className="max-w-sm px-6 text-center text-sm leading-relaxed text-slate-300">
-                  <p>{cameraError}</p>
-                  <label className="mt-4 inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700">
-                    <ImagePlus className="h-4 w-4" />
-                    从系统相机 / 相册选择
-                    <input
-                      type="file"
-                      accept="image/*"
-                      capture="environment"
-                      className="hidden"
-                      onChange={(e) => {
-                        if (e.target.files) {
-                          void addImageFiles(Array.from(e.target.files));
-                          closeCamera();
-                        }
-                      }}
-                    />
-                  </label>
-                </div>
-              ) : (
-                <>
-                  <video
-                    ref={videoRef}
-                    playsInline
-                    muted
-                    autoPlay
-                    className="h-full w-full object-contain"
-                  />
-                  <div className="pointer-events-none absolute inset-6 rounded-2xl border-2 border-dashed border-cyan-400/70" />
-                </>
-              )}
-            </div>
-
-            {!cameraError && (
-              <div className="flex items-center justify-center gap-3 border-t border-slate-800 px-5 py-4">
-                <button
-                  type="button"
-                  onClick={() => void captureFromCamera()}
-                  className="btn-shimmer inline-flex items-center gap-2 rounded-full bg-gradient-to-r from-blue-600 to-cyan-500 px-7 py-2.5 text-sm font-bold text-white shadow-lg shadow-cyan-500/30"
-                >
-                  <Camera className="h-4 w-4" />
-                  立即拍摄这一页
-                </button>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
+      {/* True Full-Screen Native-Style Camera Scanner */}
+      <FullscreenCamera
+        open={cameraOpen}
+        existingCount={pages.length}
+        lastThumbUrl={lastThumbUrl}
+        onClose={() => setCameraOpen(false)}
+        onCapture={(file) => addImageFiles([file], false)}
+        onImportFiles={(files) => addImageFiles(files, true)}
+      />
     </div>
   );
 }

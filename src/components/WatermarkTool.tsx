@@ -49,6 +49,26 @@ export function WatermarkTool() {
     };
   }, [asset?.imageUrl]);
 
+  // Clipboard paste (Ctrl+V) support for ID/document screenshots
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      for (const item of items) {
+        if (item.type.startsWith('image/')) {
+          const blob = item.getAsFile();
+          if (blob) {
+            e.preventDefault();
+            void handleSelectFile([new File([blob], `剪贴板图片_${Date.now()}.png`, { type: blob.type })]);
+            return;
+          }
+        }
+      }
+    };
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  });
+
   // Render raw PDF page into offscreen source canvas whenever file or previewPage changes
   useEffect(() => {
     if (!asset || asset.kind !== 'pdf' || !asset.pdfBytes) return;

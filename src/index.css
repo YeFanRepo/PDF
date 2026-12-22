@@ -114,6 +114,19 @@
   }
 }
 
+@keyframes shutter-flash {
+  0% {
+    opacity: 0.92;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+.shutter-flash {
+  animation: shutter-flash 260ms ease-out forwards;
+}
+
 .aurora-orb-a {
   animation: aurora-drift-a 16s ease-in-out infinite;
 }
