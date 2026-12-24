@@ -104,6 +104,168 @@ export async function readPdfMetaAndThumbnails(
   };
 }
 
+export interface PdfTextBlock {
+  id: string;
+  text: string;
+  x: number; // normalized 0..1 relative to rendered canvas
+  y: number;
+  w: number;
+  h: number;
+  fontSizePx: number;
+}
+
+interface RawTextBox {
+  str: string;
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+  fontSizePx: number;
+}
+
+function groupRawTextItemsToLines(
+  items: RawTextBox[],
+  canvasW: number,
+  canvasH: number,
+): PdfTextBlock[] {
+  if (items.length === 0) return [];
+
+  // Sort top-to-bottom, then left-to-right
+  const sorted = [...items].sort((a, b) => {
+    const lineTol = Math.min(a.fontSizePx, b.fontSizePx) * 0.48;
+    if (Math.abs(a.top - b.top) > lineTol) return a.top - b.top;
+    return a.left - b.left;
+  });
+
+  const groups: RawTextBox[][] = [];
+  for (const box of sorted) {
+    const lastGroup = groups[groups.length - 1];
+    if (!lastGroup) {
+      groups.push([box]);
+      continue;
+    }
+    const prev = lastGroup[lastGroup.length - 1];
+    const refH = Math.max(prev.fontSizePx, box.fontSizePx);
+    const sameLine = Math.abs(box.top - prev.top) <= refH * 0.55;
+    const horizontalGap = box.left - prev.right;
+    const closeEnough = horizontalGap >= -refH * 0.8 && horizontalGap <= refH * 1.45;
+    const similarSize = Math.abs(prev.fontSizePx - box.fontSizePx) <= Math.max(4, refH * 0.35);
+
+    if (sameLine && closeEnough && similarSize) {
+      lastGroup.push(box);
+    } else {
+      groups.push([box]);
+    }
+  }
+
+  return groups
+    .map((group) => {
+      let text = '';
+      let left = Infinity;
+      let top = Infinity;
+      let right = -Infinity;
+      let bottom = -Infinity;
+      let sizeSum = 0;
+
+      for (let i = 0; i < group.length; i++) {
+        const g = group[i];
+        if (i > 0) {
+          const prev = group[i - 1];
+          const gap = g.left - prev.right;
+          if (gap > Math.max(g.fontSizePx * 0.25, 2) && !text.endsWith(' ') && !g.str.startsWith(' ')) {
+            text += ' ';
+          }
+        }
+        text += g.str;
+        left = Math.min(left, g.left);
+        top = Math.min(top, g.top);
+        right = Math.max(right, g.right);
+        bottom = Math.max(bottom, g.bottom);
+        sizeSum += g.fontSizePx;
+      }
+
+      const trimmed = text.trim();
+      if (!trimmed) return null;
+
+      const x = Math.max(0, Math.min(0.99, left / Math.max(1, canvasW)));
+      const y = Math.max(0, Math.min(0.99, top / Math.max(1, canvasH)));
+      const w = Math.max(0.01, Math.min(1 - x, (right - left) / Math.max(1, canvasW)));
+      const h = Math.max(0.01, Math.min(1 - y, (bottom - top) / Math.max(1, canvasH)));
+
+      return {
+        id: uid('tb'),
+        text: trimmed,
+        x,
+        y,
+        w,
+        h,
+        fontSizePx: Math.max(10, Math.round(sizeSum / group.length)),
+      } satisfies PdfTextBlock;
+    })
+    .filter((b): b is PdfTextBlock => b !== null);
+}
+
+export async function renderPdfPageWithTextBlocks(
+  bytes: Uint8Array,
+  pageNumber1Based: number,
+  maxWidth = 1600,
+): Promise<{
+  canvas: HTMLCanvasElement;
+  widthPt: number;
+  heightPt: number;
+  textBlocks: PdfTextBlock[];
+}> {
+  return withPdfJsDoc(bytes, async (pdfDoc) => {
+    const safePage = Math.min(Math.max(1, pageNumber1Based), pdfDoc.numPages);
+    const page = await pdfDoc.getPage(safePage);
+    const baseViewport = page.getViewport({ scale: 1 });
+    const scale = Math.min(2.5, maxWidth / Math.max(1, baseViewport.width));
+    const viewport = page.getViewport({ scale });
+
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(viewport.width));
+    canvas.height = Math.max(1, Math.round(viewport.height));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('浏览器不支持 Canvas 渲染');
+
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    await page.render({ canvas, canvasContext: ctx, viewport }).promise;
+
+    // Extract text layer coordinates in the exact rendered viewport pixel space
+    const rawBoxes: RawTextBox[] = [];
+    try {
+      const content = await page.getTextContent();
+      for (const item of content.items) {
+        if (!('str' in item) || !item.str || !item.str.trim()) continue;
+        const tx = pdfjsLib.Util.transform(viewport.transform, item.transform);
+        const fontHeight =
+          Math.hypot(tx[2], tx[3]) ||
+          Math.hypot(tx[0], tx[1]) ||
+          Math.max(8, (item.height || 12) * scale);
+        const boxWidth = Math.max(fontHeight * 0.45, (item.width || 0) * scale);
+        const left = tx[4];
+        const top = tx[5] - fontHeight * 0.86;
+        const bottom = tx[5] + fontHeight * 0.16;
+        rawBoxes.push({
+          str: item.str,
+          left,
+          top,
+          right: left + boxWidth,
+          bottom,
+          fontSizePx: fontHeight,
+        });
+      }
+    } catch {
+      // Non-fatal: scanned PDFs or unusual encodings simply yield 0 text blocks
+    }
+
+    page.cleanup();
+    const textBlocks = groupRawTextItemsToLines(rawBoxes, canvas.width, canvas.height);
+    return { canvas, widthPt: baseViewport.width, heightPt: baseViewport.height, textBlocks };
+  });
+}
+
 export async function renderSinglePdfPageToCanvas(
   bytes: Uint8Array,
   pageNumber1Based: number,

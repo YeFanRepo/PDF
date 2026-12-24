@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
+  Copy,
   Crop,
   Download,
   Eraser,
@@ -12,9 +13,11 @@ import {
   Grid2x2,
   Highlighter,
   PenLine,
+  Pipette,
   Redo2,
   RotateCcw,
   RotateCw,
+  ScanText,
   SlidersHorizontal,
   Square,
   Trash2,
@@ -31,26 +34,38 @@ import {
   getExtensionForMime,
   loadImageElement,
   stripExtension,
+  uid,
 } from '../lib/format';
-import { getPdfPageCount, renderSinglePdfPageToCanvas } from '../lib/pdfEngine';
+import {
+  getPdfPageCount,
+  renderPdfPageWithTextBlocks,
+  type PdfTextBlock,
+} from '../lib/pdfEngine';
 import { createDemoScanImageFile } from '../lib/demoAssets';
 import {
   ADJUST_PRESETS,
   DEFAULT_ADJUST,
+  FONT_PRESETS,
   applyAdjustmentsToCanvas,
   clamp,
   createTransformedCanvas,
   cropCanvas,
+  drawTextLayersOnContext,
+  measureTextLayerBounds,
   paintMosaicAt,
+  samplePixelHex,
+  sampleRegionColors,
   type AdjustPreset,
   type AdjustSettings,
   type CropRect,
+  type FontPresetId,
+  type TextLayerItem,
 } from '../lib/imageEditor';
 import { FileDropzone } from './FileDropzone';
 import { ProgressBanner } from './ProgressBanner';
 
 type EditorTab = 'adjust' | 'crop' | 'draw';
-type DrawTool = 'mosaic' | 'rect' | 'brush' | 'highlighter' | 'eraser' | 'text';
+type DrawTool = 'mosaic' | 'rect' | 'brush' | 'highlighter' | 'eyedropper' | 'eraser' | 'text';
 
 interface EditorAsset {
   kind: 'image' | 'pdf';
@@ -116,13 +131,37 @@ export function ImageEditorTool() {
     startRect: CropRect;
   } | null>(null);
 
-  // Draw / Redact / Text state
+  // Draw / Redact / Eyedropper / Text Layers state
   const [drawTool, setDrawTool] = useState<DrawTool>('mosaic');
   const [brushSize, setBrushSize] = useState(28);
   const [mosaicBlock, setMosaicBlock] = useState(16);
   const [drawColor, setDrawColor] = useState('#0f172a');
-  const [stampText, setStampText] = useState('已核验');
-  const [stampFontSize, setStampFontSize] = useState(36);
+  const [pickedHex, setPickedHex] = useState<string | null>(null);
+  const [hoverColor, setHoverColor] = useState<{ hex: string; pctX: number; pctY: number } | null>(null);
+
+  // New text defaults & live editable text layers
+  const [stampText, setStampText] = useState('修订文字');
+  const [stampFontSize, setStampFontSize] = useState(32);
+  const [stampFontId, setStampFontId] = useState<FontPresetId>('sans');
+  const [stampBold, setStampBold] = useState(false);
+  const [textLayers, setTextLayers] = useState<TextLayerItem[]>([]);
+  const [selectedTextId, setSelectedTextId] = useState<string | null>(null);
+  const textEditorRef = useRef<HTMLTextAreaElement | null>(null);
+  const textDragRef = useRef<{
+    id: string;
+    startClientX: number;
+    startClientY: number;
+    startX: number;
+    startY: number;
+    stageW: number;
+    stageH: number;
+  } | null>(null);
+
+  // PDF text-block click-to-replace state
+  const [pdfTextBlocks, setPdfTextBlocks] = useState<PdfTextBlock[]>([]);
+  const [detectTextMode, setDetectTextMode] = useState(false);
+
+  const selectedTextLayer = textLayers.find((t) => t.id === selectedTextId) ?? null;
 
   const drawingRef = useRef(false);
   const lastPtRef = useRef<{ x: number; y: number } | null>(null);
@@ -176,6 +215,7 @@ export function ImageEditorTool() {
 
     ctx.drawImage(adj, 0, 0);
     ctx.drawImage(ov, 0, 0);
+    drawTextLayersOnContext(ctx, textLayers, disp.width, disp.height);
 
     // Live preview for rectangle redaction drag
     if (drawTool === 'rect' && rectStartRef.current && rectCurrentRef.current) {
@@ -194,9 +234,9 @@ export function ImageEditorTool() {
       ctx.strokeRect(x, y, w, h);
       ctx.restore();
     }
-  }, [comparingOriginal, drawColor, drawTool]);
+  }, [comparingOriginal, drawColor, drawTool, textLayers]);
 
-  const initLayersFromCanvas = useCallback((source: HTMLCanvasElement) => {
+  const initLayersFromCanvas = useCallback((source: HTMLCanvasElement, blocks: PdfTextBlock[] = []) => {
     const base = copyCanvas(source);
     const adj = copyCanvas(source);
     const ov = document.createElement('canvas');
@@ -210,6 +250,10 @@ export function ImageEditorTool() {
     setCanvasSize({ w: base.width, h: base.height });
     setAdjust(DEFAULT_ADJUST);
     setCropRect(DEFAULT_CROP);
+    setTextLayers([]);
+    setSelectedTextId(null);
+    setPdfTextBlocks(blocks);
+    setHoverColor(null);
     setAssetVersion((v) => v + 1);
 
     const blankSnap = ov.toDataURL('image/png');
@@ -254,10 +298,10 @@ export function ImageEditorTool() {
     compositeDisplay();
   }, [adjust, assetVersion, canvasSize.w, compositeDisplay]);
 
-  // Recomposite when compare toggle changes
+  // Recomposite when compare toggle or text layers change
   useEffect(() => {
     compositeDisplay();
-  }, [comparingOriginal, compositeDisplay]);
+  }, [comparingOriginal, textLayers, compositeDisplay]);
 
   // Keyboard shortcuts for Undo / Redo
   useEffect(() => {
@@ -265,6 +309,12 @@ export function ImageEditorTool() {
       if (!asset) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if ((e.key === 'Delete' || e.key === 'Backspace') && selectedTextId) {
+        e.preventDefault();
+        setTextLayers((prev) => prev.filter((t) => t.id !== selectedTextId));
+        setSelectedTextId(null);
+        return;
+      }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
         if (e.shiftKey) {
@@ -283,7 +333,7 @@ export function ImageEditorTool() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [asset, restoreOverlaySnapshot]);
+  }, [asset, restoreOverlaySnapshot, selectedTextId]);
 
   // Cleanup object URL on unmount
   useEffect(() => {
@@ -312,14 +362,16 @@ export function ImageEditorTool() {
     return () => window.removeEventListener('paste', onPaste);
   });
 
-  // Load PDF page whenever previewPage changes
+  // Load PDF page + extract text layer boxes whenever previewPage changes
   useEffect(() => {
     if (!asset || asset.kind !== 'pdf' || !asset.pdfBytes) return;
     let cancelled = false;
-    setProgress({ active: true, label: `正在载入第 ${previewPage} 页...`, current: 1, total: 1 });
-    renderSinglePdfPageToCanvas(asset.pdfBytes, previewPage, 1600)
-      .then(({ canvas }) => {
-        if (!cancelled) initLayersFromCanvas(canvas);
+    setProgress({ active: true, label: `正在载入第 ${previewPage} 页并解析文本层...`, current: 1, total: 1 });
+    renderPdfPageWithTextBlocks(asset.pdfBytes, previewPage, 1600)
+      .then(({ canvas, textBlocks }) => {
+        if (!cancelled) {
+          initLayersFromCanvas(canvas, textBlocks);
+        }
       })
       .catch(() => {
         if (!cancelled) setError('载入 PDF 页面失败');
@@ -351,22 +403,38 @@ export function ImageEditorTool() {
         const bytes = new Uint8Array(await file.arrayBuffer());
         const pageCount = await getPdfPageCount(bytes);
         setPreviewPage(1);
+        setDetectTextMode(false);
         setAsset({ kind: 'pdf', name: file.name, size: file.size, pdfBytes: bytes, pageCount });
       } else {
         const url = URL.createObjectURL(file);
         const img = await loadImageElement(url);
         const fitted = createTransformedCanvas(img, 0, false, false, 1800);
+        setDetectTextMode(false);
         setAsset({ kind: 'image', name: file.name, size: file.size, imageUrl: url });
-        initLayersFromCanvas(fitted);
+        initLayersFromCanvas(fitted, []);
       }
     } catch {
       setError('读取文件失败，请确认文件未损坏或未加密');
     }
   };
 
+  const bakeTextLayersIntoOverlay = (): HTMLCanvasElement | null => {
+    const ov = overlayCanvasRef.current;
+    if (!ov) return null;
+    if (textLayers.length > 0) {
+      const ovCtx = ov.getContext('2d');
+      if (ovCtx) {
+        drawTextLayersOnContext(ovCtx, textLayers, ov.width, ov.height);
+      }
+      setTextLayers([]);
+      setSelectedTextId(null);
+    }
+    return ov;
+  };
+
   const applyGeometryTransform = (rotation: number, flipH: boolean, flipV: boolean) => {
     const base = baseCanvasRef.current;
-    const ov = overlayCanvasRef.current;
+    const ov = bakeTextLayersIntoOverlay();
     const adj = adjustedCanvasRef.current;
     if (!base || !ov || !adj) return;
 
@@ -388,6 +456,8 @@ export function ImageEditorTool() {
     overlayCanvasRef.current = newOv;
     adjustedCanvasRef.current = copyCanvas(newBase);
     setCanvasSize({ w: newBase.width, h: newBase.height });
+    setDetectTextMode(false);
+    setPdfTextBlocks([]);
     setAssetVersion((v) => v + 1);
     const snap = newOv.toDataURL('image/png');
     resetHistoryWith(snap);
@@ -415,7 +485,7 @@ export function ImageEditorTool() {
 
   const handleApplyCrop = () => {
     const base = baseCanvasRef.current;
-    const ov = overlayCanvasRef.current;
+    const ov = bakeTextLayersIntoOverlay();
     if (!base || !ov) return;
 
     const newBase = cropCanvas(base, cropRect);
@@ -426,10 +496,102 @@ export function ImageEditorTool() {
 
     setCanvasSize({ w: newBase.width, h: newBase.height });
     setCropRect({ x: 0.04, y: 0.04, w: 0.92, h: 0.92 });
+    setDetectTextMode(false);
+    setPdfTextBlocks([]);
     setAssetVersion((v) => v + 1);
     const snap = newOv.toDataURL('image/png');
     resetHistoryWith(snap);
     setNotice(`裁剪完成，新尺寸 ${newBase.width} × ${newBase.height} px`);
+  };
+
+  const updateTextLayer = (id: string, patch: Partial<TextLayerItem>) => {
+    setTextLayers((prev) => prev.map((t) => (t.id === id ? { ...t, ...patch } : t)));
+  };
+
+  const removeTextLayer = (id: string) => {
+    setTextLayers((prev) => prev.filter((t) => t.id !== id));
+    if (selectedTextId === id) setSelectedTextId(null);
+  };
+
+  const duplicateTextLayer = (layer: TextLayerItem) => {
+    const copy: TextLayerItem = {
+      ...layer,
+      id: uid('txt'),
+      x: clamp(layer.x + 0.025, 0, 0.92),
+      y: clamp(layer.y + 0.025, 0, 0.92),
+    };
+    setTextLayers((prev) => [...prev, copy]);
+    setSelectedTextId(copy.id);
+    window.setTimeout(() => textEditorRef.current?.focus(), 30);
+  };
+
+  const handleToggleDetectText = () => {
+    if (!asset || asset.kind !== 'pdf') return;
+    if (pdfTextBlocks.length === 0) {
+      setError('当前页面是纯扫描/图片 PDF，没有内置文本层。请使用「吸管取色 + 遮盖框 + 可编辑文字」手动覆盖改字。');
+      setDetectTextMode(false);
+      return;
+    }
+    setError(null);
+    const next = !detectTextMode;
+    setDetectTextMode(next);
+    if (next) {
+      setActiveTab('draw');
+      setDrawTool('text');
+      setNotice(`已框出 ${pdfTextBlocks.length} 处 PDF 文字行，直接点击任意虚线框即可无缝覆盖并编辑新汉字。`);
+    }
+  };
+
+  const handleClickPdfTextBlock = (block: PdfTextBlock) => {
+    const adj = adjustedCanvasRef.current;
+    const ov = overlayCanvasRef.current;
+    if (!adj || !ov) return;
+    const ovCtx = ov.getContext('2d');
+    if (!ovCtx) return;
+
+    const pxRect = {
+      x: block.x * ov.width,
+      y: block.y * ov.height,
+      w: block.w * ov.width,
+      h: block.h * ov.height,
+    };
+    const { bgColor, inkColor } = sampleRegionColors(adj, pxRect);
+
+    // Paint seamless sampled-background patch onto overlay canvas (undoable via Ctrl+Z!)
+    const padX = Math.max(3, block.fontSizePx * 0.14);
+    const padY = Math.max(2, block.fontSizePx * 0.1);
+    ovCtx.save();
+    ovCtx.fillStyle = bgColor;
+    ovCtx.fillRect(pxRect.x - padX, pxRect.y - padY, pxRect.w + padX * 2, pxRect.h + padY * 2);
+    ovCtx.restore();
+    pushOverlaySnapshot();
+
+    // Create matching editable text layer right in place
+    const newLayer: TextLayerItem = {
+      id: uid('txt'),
+      text: block.text,
+      x: block.x,
+      y: block.y,
+      fontSize: Math.max(12, Math.round(block.fontSizePx)),
+      color: inkColor,
+      bgColor: null,
+      fontId: 'sans',
+      bold: false,
+      letterSpacing: 0,
+      opacity: 1,
+    };
+    setTextLayers((prev) => [...prev, newLayer]);
+    setSelectedTextId(newLayer.id);
+    setDrawColor(inkColor);
+    setActiveTab('draw');
+    setDrawTool('text');
+    setDetectTextMode(false);
+    setError(null);
+    setNotice(`已用底色 ${bgColor} 覆盖原文，请在右侧直接修改汉字并可拖动微调位置。`);
+    window.setTimeout(() => {
+      textEditorRef.current?.focus();
+      textEditorRef.current?.select();
+    }, 40);
   };
 
   // Pointer helpers mapping CSS pixels -> Canvas backing coordinates
@@ -459,22 +621,39 @@ export function ImageEditorTool() {
     const resScale = Math.max(0.6, ov.width / 900);
     const actualRadius = (brushSize / 2) * resScale;
 
-    if (drawTool === 'text') {
-      const txt = stampText.trim();
-      if (!txt) {
-        setError('请先在右侧输入要添加的文字');
-        return;
-      }
+    if (drawTool === 'eyedropper') {
+      const disp = displayCanvasRef.current;
+      const sampleSource = disp ?? adj;
+      const hex = samplePixelHex(sampleSource, pt.x, pt.y);
+      setDrawColor(hex);
+      setPickedHex(hex);
       setError(null);
-      ctx.save();
-      ctx.font = `700 ${Math.round(stampFontSize * resScale)}px "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif`;
-      ctx.fillStyle = drawColor;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(txt, pt.x, pt.y);
-      ctx.restore();
-      compositeDisplay();
-      pushOverlaySnapshot();
+      setNotice(`已取色 ${hex}（已设为当前画笔/遮盖框颜色，也可一键应用到选中文字）`);
+      return;
+    }
+
+    if (drawTool === 'text') {
+      const txt = stampText.trim() || '新文字';
+      const newLayer: TextLayerItem = {
+        id: uid('txt'),
+        text: txt,
+        x: clamp(pt.x / Math.max(1, ov.width), 0, 0.9),
+        y: clamp((pt.y - (stampFontSize * resScale) / 2) / Math.max(1, ov.height), 0, 0.92),
+        fontSize: Math.max(12, Math.round(stampFontSize * resScale)),
+        color: drawColor,
+        bgColor: null,
+        fontId: stampFontId,
+        bold: stampBold,
+        letterSpacing: 0,
+        opacity: 1,
+      };
+      setTextLayers((prev) => [...prev, newLayer]);
+      setSelectedTextId(newLayer.id);
+      setError(null);
+      window.setTimeout(() => {
+        textEditorRef.current?.focus();
+        textEditorRef.current?.select();
+      }, 30);
       return;
     }
 
@@ -521,6 +700,18 @@ export function ImageEditorTool() {
   };
 
   const handleDrawPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (activeTab === 'draw' && drawTool === 'eyedropper' && displayCanvasRef.current && !comparingOriginal) {
+      const pt = getCanvasPoint(e);
+      const disp = displayCanvasRef.current;
+      const hex = samplePixelHex(disp, pt.x, pt.y);
+      setHoverColor({
+        hex,
+        pctX: clamp(pt.x / Math.max(1, disp.width), 0, 1),
+        pctY: clamp(pt.y / Math.max(1, disp.height), 0, 1),
+      });
+      return;
+    }
+
     if (!drawingRef.current || activeTab !== 'draw') return;
     const ov = overlayCanvasRef.current;
     const adj = adjustedCanvasRef.current;
@@ -674,13 +865,66 @@ export function ImageEditorTool() {
     cropDragRef.current = null;
   };
 
+  const startTextDrag = (e: React.PointerEvent, layer: TextLayerItem) => {
+    e.stopPropagation();
+    const canvas = displayCanvasRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    setSelectedTextId(layer.id);
+    textDragRef.current = {
+      id: layer.id,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      startX: layer.x,
+      startY: layer.y,
+      stageW: Math.max(1, rect.width),
+      stageH: Math.max(1, rect.height),
+    };
+  };
+
+  const handleTextPointerMove = (e: React.PointerEvent) => {
+    const drag = textDragRef.current;
+    if (!drag) return;
+    const dx = (e.clientX - drag.startClientX) / drag.stageW;
+    const dy = (e.clientY - drag.startClientY) / drag.stageH;
+    updateTextLayer(drag.id, {
+      x: clamp(drag.startX + dx, 0, 0.96),
+      y: clamp(drag.startY + dy, 0, 0.96),
+    });
+  };
+
+  const endTextDrag = () => {
+    textDragRef.current = null;
+  };
+
+  const getTextBoxPctStyle = (layer: TextLayerItem) => {
+    const disp = displayCanvasRef.current;
+    if (!disp || canvasSize.w === 0 || canvasSize.h === 0) {
+      return { left: `${layer.x * 100}%`, top: `${layer.y * 100}%`, width: '12%', height: '6%' };
+    }
+    const ctx = disp.getContext('2d');
+    if (!ctx) {
+      return { left: `${layer.x * 100}%`, top: `${layer.y * 100}%`, width: '12%', height: '6%' };
+    }
+    const b = measureTextLayerBounds(ctx, layer, canvasSize.w, canvasSize.h);
+    return {
+      left: `${(b.x / Math.max(1, canvasSize.w)) * 100}%`,
+      top: `${(b.y / Math.max(1, canvasSize.h)) * 100}%`,
+      width: `${Math.max(4, (b.w / Math.max(1, canvasSize.w)) * 100)}%`,
+      height: `${Math.max(3, (b.h / Math.max(1, canvasSize.h)) * 100)}%`,
+    };
+  };
+
   const handleClearOverlay = () => {
     const ov = overlayCanvasRef.current;
     if (!ov) return;
     ov.getContext('2d')?.clearRect(0, 0, ov.width, ov.height);
+    setTextLayers([]);
+    setSelectedTextId(null);
     compositeDisplay();
     pushOverlaySnapshot();
-    setNotice('已清空涂抹与标注');
+    setNotice('已清空涂抹与全部文字图层');
   };
 
   const handleExport = async () => {
@@ -699,6 +943,8 @@ export function ImageEditorTool() {
       if (!ctx) throw new Error('浏览器不支持 Canvas 绘图');
       ctx.drawImage(adj, 0, 0);
       ctx.drawImage(ov, 0, 0);
+      // Render editable text layers cleanly with NO selection border
+      drawTextLayersOnContext(ctx, textLayers, out.width, out.height);
 
       const baseName = stripExtension(asset.name);
       if (exportFormat === 'application/pdf') {
@@ -734,7 +980,7 @@ export function ImageEditorTool() {
           文档精修（轻量 PS）
         </h2>
         <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-          支持图片与 PDF 页面精修：扫描件一键增白去灰底、自由裁剪旋转、马赛克打码、遮盖涂白、荧光高亮与文字盖章。
+          支持图片与 PDF 错别字修订、表格填写与批注：吸管取纸面底色、可拖动中文文字图层、一键识别 PDF 文字块原位改字。
         </p>
       </div>
 
@@ -802,6 +1048,21 @@ export function ImageEditorTool() {
                   </div>
                 )}
 
+                {asset.kind === 'pdf' && (
+                  <button
+                    type="button"
+                    onClick={handleToggleDetectText}
+                    className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-1.5 text-xs font-semibold transition ${
+                      detectTextMode
+                        ? 'border-cyan-500 bg-cyan-500 text-white shadow-sm'
+                        : 'border-cyan-500/40 bg-cyan-500/10 text-cyan-700 hover:bg-cyan-500/20 dark:text-cyan-300'
+                    }`}
+                  >
+                    <ScanText className="h-3.5 w-3.5" />
+                    {detectTextMode ? '退出识别' : `识别改字${pdfTextBlocks.length > 0 ? ` (${pdfTextBlocks.length})` : ''}`}
+                  </button>
+                )}
+
                 <button
                   type="button"
                   disabled={historyMeta.index <= 0}
@@ -859,15 +1120,114 @@ export function ImageEditorTool() {
                   onPointerDown={handleDrawPointerDown}
                   onPointerMove={handleDrawPointerMove}
                   onPointerUp={handleDrawPointerUp}
+                  onPointerLeave={() => {
+                    handleDrawPointerUp();
+                    setHoverColor(null);
+                  }}
                   onPointerCancel={handleDrawPointerUp}
                   className={`block max-h-[620px] max-w-full rounded-sm bg-white shadow-lg ${
                     activeTab === 'draw'
                       ? drawTool === 'text'
                         ? 'cursor-text touch-none'
-                        : 'cursor-crosshair touch-none'
+                        : drawTool === 'eyedropper'
+                          ? 'cursor-crosshair touch-none'
+                          : 'cursor-crosshair touch-none'
                       : ''
                   }`}
                 />
+
+                {/* Eyedropper live color swatch preview */}
+                {activeTab === 'draw' && drawTool === 'eyedropper' && hoverColor && !comparingOriginal && (
+                  <div
+                    style={{
+                      left: `${hoverColor.pctX * 100}%`,
+                      top: `${hoverColor.pctY * 100}%`,
+                      transform: `translate(${hoverColor.pctX > 0.72 ? '-115%' : '16px'}, ${hoverColor.pctY < 0.2 ? '16px' : '-44px'})`,
+                    }}
+                    className="pointer-events-none absolute z-30 flex items-center gap-2 rounded-full border border-white/80 bg-slate-950/90 px-2.5 py-1 text-[11px] font-semibold text-white shadow-xl"
+                  >
+                    <span
+                      className="h-3.5 w-3.5 rounded-full border border-white/80"
+                      style={{ backgroundColor: hoverColor.hex }}
+                    />
+                    <span className="font-mono uppercase">{hoverColor.hex}</span>
+                  </div>
+                )}
+
+                {/* Detected PDF text blocks overlay for click-to-replace */}
+                {detectTextMode && asset.kind === 'pdf' && !comparingOriginal && (
+                  <div className="absolute inset-0">
+                    {pdfTextBlocks.map((block) => (
+                      <button
+                        key={block.id}
+                        type="button"
+                        onClick={() => handleClickPdfTextBlock(block)}
+                        title={`点击覆盖并修改：「${block.text}」`}
+                        style={{
+                          left: `${block.x * 100}%`,
+                          top: `${block.y * 100}%`,
+                          width: `${block.w * 100}%`,
+                          height: `${block.h * 100}%`,
+                        }}
+                        className="absolute cursor-pointer rounded-[2px] border border-dashed border-cyan-500/85 bg-cyan-400/10 transition hover:border-solid hover:border-blue-600 hover:bg-blue-500/25"
+                      />
+                    ))}
+                  </div>
+                )}
+
+                {/* Interactive draggable editable text layer handles */}
+                {!comparingOriginal && activeTab !== 'crop' && !detectTextMode && textLayers.length > 0 && (
+                  <div
+                    className="pointer-events-none absolute inset-0"
+                    onPointerMove={handleTextPointerMove}
+                    onPointerUp={endTextDrag}
+                    onPointerCancel={endTextDrag}
+                  >
+                    {textLayers.map((layer) => {
+                      const selected = layer.id === selectedTextId;
+                      return (
+                        <div
+                          key={layer.id}
+                          role="button"
+                          tabIndex={0}
+                          aria-label={`拖动文字图层：${layer.text}`}
+                          onPointerDown={(e) => startTextDrag(e, layer)}
+                          onDoubleClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedTextId(layer.id);
+                            setActiveTab('draw');
+                            setDrawTool('text');
+                            window.setTimeout(() => {
+                              textEditorRef.current?.focus();
+                              textEditorRef.current?.select();
+                            }, 20);
+                          }}
+                          style={getTextBoxPctStyle(layer)}
+                          className={`pointer-events-auto absolute cursor-move rounded-[2px] transition ${
+                            selected
+                              ? 'border-2 border-dashed border-blue-500 bg-blue-500/5 ring-2 ring-blue-500/20'
+                              : 'border border-transparent hover:border-dashed hover:border-blue-400/70'
+                          }`}
+                        >
+                          {selected && (
+                            <button
+                              type="button"
+                              aria-label="删除选中文字"
+                              onPointerDown={(e) => e.stopPropagation()}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                removeTextLayer(layer.id);
+                              }}
+                              className="absolute -top-3 -right-3 flex h-5 w-5 items-center justify-center rounded-full bg-rose-600 text-[10px] font-bold text-white shadow hover:bg-rose-700"
+                            >
+                              ×
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
 
                 {/* Interactive Crop Overlay */}
                 {activeTab === 'crop' && canvasSize.w > 0 && !comparingOriginal && (
@@ -950,12 +1310,14 @@ export function ImageEditorTool() {
 
             {activeTab === 'draw' && (
               <p className="text-center text-xs text-slate-500 dark:text-slate-400">
-                {drawTool === 'mosaic' && '在图片上按住拖动，即可对手机号、身份证号、姓名等区域打马赛克。'}
-                {drawTool === 'rect' && '在图片上拖拽拉出实心矩形（选黑色可涂黑打码，选白色可当修正带擦掉旧字/答案）。'}
-                {drawTool === 'highlighter' && '在需要标记的重点文字上拖过，呈现半透明荧光笔效果。'}
-                {drawTool === 'brush' && '自由手绘批改、圈重点或签名标注。'}
-                {drawTool === 'eraser' && '仅擦除你画上去的马赛克/涂抹/文字，不会破坏底层文档。'}
-                {drawTool === 'text' && '输入文字后，直接点击图片上任意位置即可盖上文字标注。'}
+                {detectTextMode && '点击蓝色虚线框中的任意 PDF 文字行，自动吸取纸面底色遮盖并弹出可编辑新文字框。'}
+                {!detectTextMode && drawTool === 'mosaic' && '在图片上按住拖动，即可对敏感信息打马赛克。'}
+                {!detectTextMode && drawTool === 'rect' && '拖拽拉出实心矩形（可先用「吸管」取纸面底色无缝遮盖旧文字）。'}
+                {!detectTextMode && drawTool === 'eyedropper' && '移动鼠标实时预览像素颜色，点击任意位置即可吸取真实纸张/文字颜色。'}
+                {!detectTextMode && drawTool === 'highlighter' && '在需要标记的重点文字上拖过，呈现半透明荧光笔效果。'}
+                {!detectTextMode && drawTool === 'brush' && '自由手绘批改、圈重点或签名标注。'}
+                {!detectTextMode && drawTool === 'eraser' && '仅擦除画笔/遮盖层内容，不会破坏底层文档。'}
+                {!detectTextMode && drawTool === 'text' && '点击画面放置可编辑文字图层，支持直接拖动对齐、双击重新修改，导出时自动合成无边框。'}
               </p>
             )}
           </div>
@@ -1155,24 +1517,28 @@ export function ImageEditorTool() {
 
               {activeTab === 'draw' && (
                 <div className="space-y-4">
-                  <div className="grid grid-cols-3 gap-2">
+                  <div className="grid grid-cols-4 gap-1.5">
                     {(
                       [
                         { id: 'mosaic', label: '马赛克', icon: Grid2x2 },
                         { id: 'rect', label: '遮盖框', icon: Square },
-                        { id: 'highlighter', label: '荧光笔', icon: Highlighter },
+                        { id: 'eyedropper', label: '吸管', icon: Pipette },
+                        { id: 'text', label: '文字', icon: Type },
                         { id: 'brush', label: '画笔', icon: PenLine },
-                        { id: 'text', label: '加文字', icon: Type },
-                        { id: 'eraser', label: '橡皮擦', icon: Eraser },
+                        { id: 'highlighter', label: '荧光', icon: Highlighter },
+                        { id: 'eraser', label: '橡皮', icon: Eraser },
                       ] as const
                     ).map((tool) => {
                       const Icon = tool.icon;
-                      const active = drawTool === tool.id;
+                      const active = drawTool === tool.id && !detectTextMode;
                       return (
                         <button
                           key={tool.id}
                           type="button"
-                          onClick={() => setDrawTool(tool.id)}
+                          onClick={() => {
+                            setDetectTextMode(false);
+                            setDrawTool(tool.id);
+                          }}
                           className={`flex flex-col items-center gap-1 rounded-xl border py-2 text-[11px] font-medium transition ${
                             active
                               ? 'border-blue-500 bg-blue-50 text-blue-700 dark:bg-blue-950/50 dark:text-blue-300'
@@ -1184,9 +1550,61 @@ export function ImageEditorTool() {
                         </button>
                       );
                     })}
+                    {asset.kind === 'pdf' && (
+                      <button
+                        type="button"
+                        onClick={handleToggleDetectText}
+                        className={`flex flex-col items-center gap-1 rounded-xl border py-2 text-[11px] font-medium transition ${
+                          detectTextMode
+                            ? 'border-cyan-500 bg-cyan-500 text-white'
+                            : 'border-cyan-500/40 bg-cyan-500/10 text-cyan-700 hover:bg-cyan-500/20 dark:text-cyan-300'
+                        }`}
+                      >
+                        <ScanText className="h-4 w-4" />
+                        改原字
+                      </button>
+                    )}
                   </div>
 
-                  {drawTool !== 'text' && (
+                  {drawTool === 'eyedropper' && (
+                    <div className="space-y-2.5 rounded-xl border border-slate-200 bg-slate-50/80 p-3 text-xs dark:border-slate-700 dark:bg-slate-950/70">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-slate-700 dark:text-slate-200">
+                          当前取色
+                        </span>
+                        <span className="inline-flex items-center gap-1.5 font-mono text-[11px] uppercase text-slate-600 dark:text-slate-300">
+                          <span
+                            className="h-4 w-4 rounded border border-slate-300 dark:border-slate-600"
+                            style={{ backgroundColor: pickedHex ?? drawColor }}
+                          />
+                          {pickedHex ?? drawColor}
+                        </span>
+                      </div>
+                      <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                        在左侧点击任意纸面/文字区域即可精准吸色；再用「遮盖框」或「画笔」覆盖旧字不会留白边。
+                      </p>
+                      <div className="flex flex-wrap gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setDrawTool('rect')}
+                          className="rounded-lg border border-blue-500/40 bg-blue-500/10 px-2.5 py-1 text-[11px] font-semibold text-blue-700 dark:text-blue-300"
+                        >
+                          用此色去遮盖
+                        </button>
+                        {selectedTextLayer && (
+                          <button
+                            type="button"
+                            onClick={() => updateTextLayer(selectedTextLayer.id, { bgColor: pickedHex ?? drawColor })}
+                            className="rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-2.5 py-1 text-[11px] font-semibold text-cyan-700 dark:text-cyan-300"
+                          >
+                            设为文字底色
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {drawTool !== 'text' && drawTool !== 'eyedropper' && (
                     <div>
                       <div className="flex justify-between text-xs font-medium text-slate-700 dark:text-slate-300">
                         <span>笔刷大小</span>
@@ -1223,60 +1641,273 @@ export function ImageEditorTool() {
                   )}
 
                   {drawTool === 'text' && (
-                    <div className="space-y-3">
-                      <div>
-                        <label className="text-xs font-semibold text-slate-700 dark:text-slate-200">
-                          文字内容（输入后点击左侧图片放置）
+                    <div className="space-y-3 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/60">
+                      <div className="flex items-center justify-between gap-2">
+                        <label className="text-xs font-bold text-slate-800 dark:text-slate-100">
+                          {selectedTextLayer ? '编辑当前文字图层' : '新建文字预设（点击画面放置）'}
                         </label>
-                        <input
-                          type="text"
-                          value={stampText}
-                          onChange={(e) => setStampText(e.target.value)}
-                          className="mt-1.5 w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-900 outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
-                        />
+                        {selectedTextLayer && (
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => duplicateTextLayer(selectedTextLayer)}
+                              title="复制图层"
+                              className="rounded-lg border border-slate-200 bg-white p-1 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
+                            >
+                              <Copy className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => removeTextLayer(selectedTextLayer.id)}
+                              title="删除图层"
+                              className="rounded-lg border border-rose-200 bg-white p-1 text-rose-600 hover:bg-rose-50 dark:border-rose-900/60 dark:bg-slate-900 dark:text-rose-400"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        )}
                       </div>
-                      <div>
-                        <div className="flex justify-between text-xs font-medium text-slate-700 dark:text-slate-300">
-                          <span>字号</span>
-                          <span className="tabular-nums">{stampFontSize} px</span>
+
+                      <textarea
+                        ref={textEditorRef}
+                        rows={2}
+                        value={selectedTextLayer ? selectedTextLayer.text : stampText}
+                        onChange={(e) => {
+                          if (selectedTextLayer) {
+                            updateTextLayer(selectedTextLayer.id, { text: e.target.value });
+                          } else {
+                            setStampText(e.target.value);
+                          }
+                        }}
+                        placeholder="输入中文文字，支持换行..."
+                        className="w-full resize-none rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-900 dark:text-white"
+                      />
+
+                      {/* Font family presets */}
+                      <div className="grid grid-cols-4 gap-1.5">
+                        {FONT_PRESETS.map((fp) => {
+                          const currentFont = selectedTextLayer ? selectedTextLayer.fontId : stampFontId;
+                          const active = currentFont === fp.id;
+                          return (
+                            <button
+                              key={fp.id}
+                              type="button"
+                              onClick={() => {
+                                if (selectedTextLayer) {
+                                  updateTextLayer(selectedTextLayer.id, { fontId: fp.id });
+                                } else {
+                                  setStampFontId(fp.id);
+                                }
+                              }}
+                              className={`rounded-lg border py-1 text-[11px] font-medium transition ${
+                                active
+                                  ? 'border-blue-500 bg-blue-600 text-white'
+                                  : 'border-slate-200 bg-white text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'
+                              }`}
+                            >
+                              {fp.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      {/* Size & Bold */}
+                      <div className="grid grid-cols-2 gap-3">
+                        <div>
+                          <div className="flex justify-between text-[11px] font-medium text-slate-700 dark:text-slate-300">
+                            <span>字号</span>
+                            <span className="tabular-nums">
+                              {selectedTextLayer ? selectedTextLayer.fontSize : stampFontSize}px
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={12}
+                            max={96}
+                            step={1}
+                            value={selectedTextLayer ? selectedTextLayer.fontSize : stampFontSize}
+                            onChange={(e) => {
+                              const val = parseInt(e.target.value, 10);
+                              if (selectedTextLayer) {
+                                updateTextLayer(selectedTextLayer.id, { fontSize: val });
+                              } else {
+                                setStampFontSize(val);
+                              }
+                            }}
+                            className="mt-1 w-full accent-blue-600"
+                          />
                         </div>
-                        <input
-                          type="range"
-                          min={16}
-                          max={96}
-                          step={2}
-                          value={stampFontSize}
-                          onChange={(e) => setStampFontSize(parseInt(e.target.value, 10))}
-                          className="mt-1 w-full accent-blue-600"
-                        />
+
+                        {selectedTextLayer ? (
+                          <div>
+                            <div className="flex justify-between text-[11px] font-medium text-slate-700 dark:text-slate-300">
+                              <span>字间距</span>
+                              <span className="tabular-nums">{selectedTextLayer.letterSpacing}px</span>
+                            </div>
+                            <input
+                              type="range"
+                              min={-2}
+                              max={20}
+                              step={0.5}
+                              value={selectedTextLayer.letterSpacing}
+                              onChange={(e) =>
+                                updateTextLayer(selectedTextLayer.id, {
+                                  letterSpacing: parseFloat(e.target.value),
+                                })
+                              }
+                              className="mt-1 w-full accent-blue-600"
+                            />
+                          </div>
+                        ) : (
+                          <div className="flex items-end">
+                            <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-700 dark:text-slate-300">
+                              <input
+                                type="checkbox"
+                                checked={stampBold}
+                                onChange={(e) => setStampBold(e.target.checked)}
+                                className="h-3.5 w-3.5 accent-blue-600"
+                              />
+                              默认加粗
+                            </label>
+                          </div>
+                        )}
                       </div>
+
+                      {selectedTextLayer && (
+                        <>
+                          <div className="grid grid-cols-2 gap-3">
+                            <div>
+                              <div className="flex justify-between text-[11px] font-medium text-slate-700 dark:text-slate-300">
+                                <span>不透明度</span>
+                                <span className="tabular-nums">
+                                  {Math.round(selectedTextLayer.opacity * 100)}%
+                                </span>
+                              </div>
+                              <input
+                                type="range"
+                                min={0.15}
+                                max={1}
+                                step={0.05}
+                                value={selectedTextLayer.opacity}
+                                onChange={(e) =>
+                                  updateTextLayer(selectedTextLayer.id, {
+                                    opacity: parseFloat(e.target.value),
+                                  })
+                                }
+                                className="mt-1 w-full accent-blue-600"
+                              />
+                            </div>
+                            <div className="flex items-end justify-between gap-2">
+                              <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-700 dark:text-slate-300">
+                                <input
+                                  type="checkbox"
+                                  checked={selectedTextLayer.bold}
+                                  onChange={(e) =>
+                                    updateTextLayer(selectedTextLayer.id, { bold: e.target.checked })
+                                  }
+                                  className="h-3.5 w-3.5 accent-blue-600"
+                                />
+                                加粗
+                              </label>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  updateTextLayer(selectedTextLayer.id, {
+                                    bgColor: selectedTextLayer.bgColor ? null : (pickedHex ?? '#ffffff'),
+                                  })
+                                }
+                                className={`rounded-lg border px-2 py-0.5 text-[10px] font-semibold ${
+                                  selectedTextLayer.bgColor
+                                    ? 'border-blue-500 bg-blue-500 text-white'
+                                    : 'border-slate-300 bg-white text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'
+                                }`}
+                              >
+                                {selectedTextLayer.bgColor ? '去底色' : '加底色'}
+                              </button>
+                            </div>
+                          </div>
+
+                          {selectedTextLayer.bgColor && (
+                            <div className="flex items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-300">
+                              <span>文字背景覆盖色</span>
+                              <div className="flex items-center gap-1.5">
+                                <input
+                                  type="color"
+                                  value={selectedTextLayer.bgColor}
+                                  onChange={(e) =>
+                                    updateTextLayer(selectedTextLayer.id, { bgColor: e.target.value })
+                                  }
+                                  className="h-5 w-7 cursor-pointer rounded border border-slate-300 bg-transparent p-0.5 dark:border-slate-600"
+                                />
+                                <span className="font-mono uppercase">{selectedTextLayer.bgColor}</span>
+                              </div>
+                            </div>
+                          )}
+                        </>
+                      )}
+
+                      {textLayers.length > 0 && (
+                        <div className="flex items-center justify-between border-t border-slate-200/70 pt-2 text-[11px] text-slate-500 dark:border-slate-800 dark:text-slate-400">
+                          <span>共 {textLayers.length} 个可编辑文字图层</span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedTextId(null);
+                              setNotice('已取消选中，点击画面可继续新建文字图层');
+                            }}
+                            className="text-blue-600 hover:underline dark:text-cyan-300"
+                          >
+                            + 新建文字
+                          </button>
+                        </div>
+                      )}
                     </div>
                   )}
 
                   {drawTool !== 'mosaic' && drawTool !== 'eraser' && (
                     <div>
                       <label className="text-xs font-semibold text-slate-700 dark:text-slate-200">
-                        颜色
+                        {drawTool === 'text' && selectedTextLayer ? '选中文字颜色' : '颜色'}
                       </label>
                       <div className="mt-1.5 flex flex-wrap items-center gap-2">
-                        {DRAW_COLORS.map((swatch) => (
-                          <button
-                            key={swatch.value}
-                            type="button"
-                            title={swatch.label}
-                            onClick={() => setDrawColor(swatch.value)}
-                            className={`h-6 w-6 rounded-full border-2 transition ${
-                              drawColor.toLowerCase() === swatch.value
-                                ? 'scale-110 border-blue-500 ring-2 ring-blue-500/30'
-                                : 'border-slate-300 shadow-xs dark:border-slate-600'
-                            }`}
-                            style={{ backgroundColor: swatch.value }}
-                          />
-                        ))}
+                        {DRAW_COLORS.map((swatch) => {
+                          const currentHex =
+                            drawTool === 'text' && selectedTextLayer
+                              ? selectedTextLayer.color
+                              : drawColor;
+                          return (
+                            <button
+                              key={swatch.value}
+                              type="button"
+                              title={swatch.label}
+                              onClick={() => {
+                                setDrawColor(swatch.value);
+                                if (drawTool === 'text' && selectedTextLayer) {
+                                  updateTextLayer(selectedTextLayer.id, { color: swatch.value });
+                                }
+                              }}
+                              className={`h-6 w-6 rounded-full border-2 transition ${
+                                currentHex.toLowerCase() === swatch.value
+                                  ? 'scale-110 border-blue-500 ring-2 ring-blue-500/30'
+                                  : 'border-slate-300 shadow-xs dark:border-slate-600'
+                              }`}
+                              style={{ backgroundColor: swatch.value }}
+                            />
+                          );
+                        })}
                         <input
                           type="color"
-                          value={drawColor}
-                          onChange={(e) => setDrawColor(e.target.value)}
+                          value={
+                            drawTool === 'text' && selectedTextLayer
+                              ? selectedTextLayer.color
+                              : drawColor
+                          }
+                          onChange={(e) => {
+                            setDrawColor(e.target.value);
+                            if (drawTool === 'text' && selectedTextLayer) {
+                              updateTextLayer(selectedTextLayer.id, { color: e.target.value });
+                            }
+                          }}
                           className="h-6 w-8 cursor-pointer rounded border border-slate-200 bg-transparent p-0.5 dark:border-slate-700"
                         />
                       </div>

@@ -261,3 +261,218 @@ export function cropCanvas(source: HTMLCanvasElement, crop: CropRect): HTMLCanva
   }
   return out;
 }
+
+export function rgbToHex(r: number, g: number, b: number): string {
+  const toHex = (n: number) => clamp(Math.round(n), 0, 255).toString(16).padStart(2, '0');
+  return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
+}
+
+export function samplePixelHex(canvas: HTMLCanvasElement, x: number, y: number): string {
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return '#ffffff';
+  const radius = 1;
+  const sx = clamp(Math.floor(x - radius), 0, canvas.width - 1);
+  const sy = clamp(Math.floor(y - radius), 0, canvas.height - 1);
+  const sw = Math.min(canvas.width - sx, radius * 2 + 1);
+  const sh = Math.min(canvas.height - sy, radius * 2 + 1);
+  const data = ctx.getImageData(sx, sy, sw, sh).data;
+  let r = 0;
+  let g = 0;
+  let b = 0;
+  const n = Math.max(1, sw * sh);
+  for (let i = 0; i < data.length; i += 4) {
+    r += data[i];
+    g += data[i + 1];
+    b += data[i + 2];
+  }
+  return rgbToHex(r / n, g / n, b / n);
+}
+
+function median(values: number[]): number {
+  if (values.length === 0) return 255;
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.floor(sorted.length / 2)];
+}
+
+/**
+ * Samples the ring of pixels around a rectangle to robustly detect the paper/background color
+ * for seamless typo-cover patching (works on gray scans, cream paper, or colored headers).
+ */
+export function sampleRegionColors(
+  canvas: HTMLCanvasElement,
+  rect: { x: number; y: number; w: number; h: number },
+): { bgColor: string; inkColor: string } {
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return { bgColor: '#ffffff', inkColor: '#0f172a' };
+
+  const pad = 4;
+  const left = clamp(Math.floor(rect.x - pad), 0, canvas.width - 1);
+  const top = clamp(Math.floor(rect.y - pad), 0, canvas.height - 1);
+  const right = clamp(Math.ceil(rect.x + rect.w + pad), left + 1, canvas.width);
+  const bottom = clamp(Math.ceil(rect.y + rect.h + pad), top + 1, canvas.height);
+  const bw = right - left;
+  const bh = bottom - top;
+  const data = ctx.getImageData(left, top, bw, bh).data;
+
+  const br: number[] = [];
+  const bg: number[] = [];
+  const bb: number[] = [];
+
+  for (let y = 0; y < bh; y++) {
+    for (let x = 0; x < bw; x++) {
+      const onBorder = x < 3 || x >= bw - 3 || y < 3 || y >= bh - 3;
+      if (!onBorder) continue;
+      const idx = (y * bw + x) * 4;
+      br.push(data[idx]);
+      bg.push(data[idx + 1]);
+      bb.push(data[idx + 2]);
+    }
+  }
+
+  const bgR = median(br);
+  const bgG = median(bg);
+  const bgB = median(bb);
+  const bgColor = rgbToHex(bgR, bgG, bgB);
+
+  // Detect ink color by picking the strongest-contrast pixels inside the box
+  const candidates: Array<{ dist: number; r: number; g: number; b: number }> = [];
+  for (let y = 3; y < bh - 3; y++) {
+    for (let x = 3; x < bw - 3; x++) {
+      const idx = (y * bw + x) * 4;
+      const r = data[idx];
+      const g = data[idx + 1];
+      const b = data[idx + 2];
+      const dist = Math.hypot(r - bgR, g - bgG, b - bgB);
+      if (dist > 42) {
+        candidates.push({ dist, r, g, b });
+      }
+    }
+  }
+
+  if (candidates.length === 0) {
+    const bgLum = 0.299 * bgR + 0.587 * bgG + 0.114 * bgB;
+    return { bgColor, inkColor: bgLum > 140 ? '#0f172a' : '#ffffff' };
+  }
+
+  candidates.sort((a, b) => b.dist - a.dist);
+  const topN = candidates.slice(0, Math.max(8, Math.floor(candidates.length * 0.25)));
+  const inkR = topN.reduce((s, c) => s + c.r, 0) / topN.length;
+  const inkG = topN.reduce((s, c) => s + c.g, 0) / topN.length;
+  const inkB = topN.reduce((s, c) => s + c.b, 0) / topN.length;
+  return { bgColor, inkColor: rgbToHex(inkR, inkG, inkB) };
+}
+
+export type FontPresetId = 'sans' | 'serif' | 'kaiti' | 'mono';
+
+export const FONT_PRESETS: Array<{ id: FontPresetId; label: string; css: string }> = [
+  {
+    id: 'sans',
+    label: '黑体',
+    css: '"PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif',
+  },
+  {
+    id: 'serif',
+    label: '宋体',
+    css: '"Songti SC", "STSong", "SimSun", "Noto Serif CJK SC", serif',
+  },
+  {
+    id: 'kaiti',
+    label: '楷体',
+    css: '"Kaiti SC", "STKaiti", "KaiTi", "FangSong", serif',
+  },
+  {
+    id: 'mono',
+    label: '等宽',
+    css: '"JetBrains Mono", "SFMono-Regular", Consolas, monospace',
+  },
+];
+
+export interface TextLayerItem {
+  id: string;
+  text: string;
+  x: number; // left normalized 0..1 relative to canvas width
+  y: number; // top normalized 0..1 relative to canvas height
+  fontSize: number; // canvas pixel size
+  color: string;
+  bgColor: string | null; // optional background fill behind the text
+  fontId: FontPresetId;
+  bold: boolean;
+  letterSpacing: number; // canvas px
+  opacity: number; // 0.1 ~ 1
+}
+
+export function measureTextLayerBounds(
+  ctx: CanvasRenderingContext2D,
+  layer: TextLayerItem,
+  canvasW: number,
+  canvasH: number,
+): { x: number; y: number; w: number; h: number; lineHeight: number; lines: string[] } {
+  const font = FONT_PRESETS.find((f) => f.id === layer.fontId)?.css ?? FONT_PRESETS[0].css;
+  const fs = Math.max(8, layer.fontSize);
+  const lineHeight = fs * 1.28;
+  const lines = (layer.text || ' ').split('\n');
+
+  ctx.save();
+  ctx.font = `${layer.bold ? '700' : '400'} ${fs}px ${font}`;
+  let maxW = fs;
+  for (const line of lines) {
+    const baseW = ctx.measureText(line).width;
+    const extraSpacing = Math.max(0, line.length - 1) * layer.letterSpacing;
+    maxW = Math.max(maxW, baseW + extraSpacing);
+  }
+  ctx.restore();
+
+  const totalH = Math.max(lineHeight, lines.length * lineHeight);
+  return {
+    x: layer.x * canvasW,
+    y: layer.y * canvasH,
+    w: maxW,
+    h: totalH,
+    lineHeight,
+    lines,
+  };
+}
+
+export function drawTextLayersOnContext(
+  ctx: CanvasRenderingContext2D,
+  layers: TextLayerItem[],
+  canvasW: number,
+  canvasH: number,
+): void {
+  for (const layer of layers) {
+    if (!layer.text) continue;
+    const font = FONT_PRESETS.find((f) => f.id === layer.fontId)?.css ?? FONT_PRESETS[0].css;
+    const bounds = measureTextLayerBounds(ctx, layer, canvasW, canvasH);
+
+    ctx.save();
+    ctx.globalAlpha = clamp(layer.opacity, 0.05, 1);
+
+    if (layer.bgColor) {
+      const padX = Math.max(3, layer.fontSize * 0.14);
+      const padY = Math.max(2, layer.fontSize * 0.1);
+      ctx.fillStyle = layer.bgColor;
+      ctx.fillRect(bounds.x - padX, bounds.y - padY, bounds.w + padX * 2, bounds.h + padY * 2);
+    }
+
+    ctx.font = `${layer.bold ? '700' : '400'} ${Math.max(8, layer.fontSize)}px ${font}`;
+    ctx.fillStyle = layer.color;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+
+    bounds.lines.forEach((line, lineIdx) => {
+      const y = bounds.y + lineIdx * bounds.lineHeight + layer.fontSize * 0.12;
+      if (Math.abs(layer.letterSpacing) < 0.1) {
+        ctx.fillText(line, bounds.x, y);
+      } else {
+        // Manual per-char spacing works uniformly across all browsers
+        let cursorX = bounds.x;
+        for (const ch of line) {
+          ctx.fillText(ch, cursorX, y);
+          cursorX += ctx.measureText(ch).width + layer.letterSpacing;
+        }
+      }
+    });
+
+    ctx.restore();
+  }
+}
